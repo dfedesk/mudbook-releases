@@ -1,0 +1,243 @@
+# MudBook Windows release: sign EVERYTHING before latest.yml / blockmap exist, then attach to a DRAFT release.
+#
+# Lives in dfedesk/mudbook-releases/.github/workflows/ (copy kept in the app repo at ci/release-windows.yml).
+#
+# Flow
+#   1. Box (tools/release-win.sh): unsigned electron-builder build -> dist/win-unpacked (has app-update.yml with
+#      publisherName "DFE Desk LLC" + elevate.exe), zipped together with a slim build kit (package.json + build/).
+#      It creates a DRAFT release vX.Y.Z with ONE asset build-input-X.Y.Z.zip and dispatches this workflow.
+#      (Draft assets are visible only to repo collaborators; this workflow deletes the input zip on success.)
+#   2. Windows runner: sign the unsigned PE files in win-unpacked (MudBook.exe + bundled DLLs) with Azure Artifact
+#      Signing, then `electron-builder --prepackaged` builds the NSIS installer with win.azureSignOptions so
+#      electron-builder itself signs elevate.exe, the uninstaller and the installer, and only THEN writes the
+#      blockmap and latest.yml (their sha512/size are of the signed installer).
+#   3. Verify every signature (signtool /pa /tw + Get-AuthenticodeSignature: Valid, CN=DFE Desk LLC, timestamped),
+#      including MudBook.exe / elevate.exe / uninstaller as extracted from the final installer; verify latest.yml
+#      sha512/size; run electron-updater's own publisherName check on the installer.
+#   4. Attach installer + blockmap + latest.yml to the DRAFT (never publishes; publishing is a manual click / gh
+#      release edit --draft=false after Daniel says yes). Signed files + report also kept as a workflow artifact.
+#
+# Secrets (repo Actions secrets, never printed): AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+# AZURE_ARTIFACT_SIGNING_ENDPOINT, AZURE_ARTIFACT_SIGNING_ACCOUNT, AZURE_ARTIFACT_SIGNING_PROFILE.
+
+name: Release Windows (sign + draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Draft release tag holding build-input-<version>.zip (example: v1.3.35)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  PUBLISHER: DFE Desk LLC
+  TIMESTAMP_URL: http://timestamp.acs.microsoft.com
+  EB_VERSION: 25.1.8
+  EU_VERSION: 6.8.11
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Find the DRAFT release and download the build input
+        id: input
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "tag must look like v1.2.3" }
+          $version = $env:TAG.Substring(1)
+          $rels = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $rel = @($rels | Where-Object { $_.tag_name -eq $env:TAG })
+          if ($rel.Count -ne 1) { throw "Expected exactly one release with tag $env:TAG, found $($rel.Count)" }
+          $rel = $rel[0]
+          if (-not $rel.draft) { throw "Release $env:TAG is not a draft - refusing to touch a published release" }
+          $asset = @($rel.assets | Where-Object { $_.name -eq "build-input-$version.zip" })
+          if ($asset.Count -ne 1) { throw "Draft $env:TAG has no build-input-$version.zip" }
+          New-Item -ItemType Directory -Force work | Out-Null
+          curl.exe -sSLf -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" -o work\input.zip "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset[0].id)"
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          Expand-Archive work\input.zip -DestinationPath work -Force
+          if (-not (Test-Path work\win-unpacked\MudBook.exe)) { throw "win-unpacked\MudBook.exe missing from input" }
+          if (-not (Test-Path work\kit\package.json)) { throw "kit\package.json missing from input" }
+          $pkg = Get-Content work\kit\package.json -Raw | ConvertFrom-Json
+          if ($pkg.version -ne $version) { throw "kit version $($pkg.version) != tag $version" }
+          $au = Get-Content work\win-unpacked\resources\app-update.yml -Raw
+          if ($au -notmatch "publisherName:\s*\r?\n\s*-\s*$([regex]::Escape($env:PUBLISHER))") { throw "app-update.yml lacks publisherName $env:PUBLISHER" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "release_id=$($rel.id)" >> $env:GITHUB_OUTPUT
+          "input_asset_id=$($asset[0].id)" >> $env:GITHUB_OUTPUT
+          Write-Host "Draft $env:TAG (id $($rel.id)) input ok, version $version"
+
+      - name: List unsigned app files (exe/dll/node) in win-unpacked
+        id: list
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Resolve-Path work\win-unpacked).Path
+          $files = Get-ChildItem $root -Recurse -File -Include *.exe,*.dll,*.node |
+            Where-Object { $_.FullName -ne (Join-Path $root 'resources\elevate.exe') } |   # electron-builder re-copies + signs elevate.exe
+            Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }
+          if (-not ($files | Where-Object Name -eq 'MudBook.exe')) { throw "MudBook.exe not in the to-sign list (already signed?)" }
+          $files | ForEach-Object { Write-Host "to sign: $($_.FullName.Substring($root.Length+1))" }
+          $d = "EOF$(Get-Random)"
+          "files<<$d" >> $env:GITHUB_OUTPUT
+          $files | ForEach-Object { $_.FullName >> $env:GITHUB_OUTPUT }
+          $d >> $env:GITHUB_OUTPUT
+
+      - name: Sign app files (Azure Artifact Signing)
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ steps.list.outputs.files }}
+          file-digest: SHA256
+          timestamp-rfc3161: ${{ env.TIMESTAMP_URL }}
+          timestamp-digest: SHA256
+          description: MudBook
+          description-url: https://mudbook.app
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install electron-builder (pinned)
+        shell: pwsh
+        run: |
+          npm install --prefix ebtool --no-save --no-audit --no-fund electron-builder@$env:EB_VERSION electron-updater@$env:EU_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+
+      - name: Build NSIS installer from the signed app (electron-builder signs elevate, uninstaller, installer)
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AS_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AS_ACCOUNT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AS_PROFILE: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cfg = @{ win = @{ azureSignOptions = @{
+              endpoint = $env:AS_ENDPOINT; codeSigningAccountName = $env:AS_ACCOUNT; certificateProfileName = $env:AS_PROFILE
+              TimestampRfc3161 = $env:TIMESTAMP_URL; TimestampDigest = 'SHA256'; FileDigest = 'SHA256'
+              Description = 'MudBook'; DescriptionUrl = 'https://mudbook.app' } } }
+          $kit = Get-Content work\kit\package.json -Raw | ConvertFrom-Json -AsHashtable
+          foreach ($k in $cfg.win.Keys) { $kit.build.win[$k] = $cfg.win[$k] }
+          $kit.build | ConvertTo-Json -Depth 20 | Set-Content work\kit\eb-config.json -Encoding utf8NoBOM   # runner-only, not uploaded
+          node ebtool\node_modules\electron-builder\cli.js --projectDir work\kit --config work\kit\eb-config.json `
+            --win nsis --x64 --prepackaged (Resolve-Path work\win-unpacked).Path --publish never
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder failed ($LASTEXITCODE)" }
+          Remove-Item work\kit\eb-config.json
+          Get-ChildItem work\kit\dist | Format-Table Name, Length
+
+      - name: Verify every signature, latest.yml and the updater publisher check
+        id: verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ steps.input.outputs.version }}'
+          $dist = (Resolve-Path work\kit\dist).Path
+          $inst = Join-Path $dist "MudBook-Setup-$v.exe"
+          if (-not (Test-Path $inst)) { throw "installer missing" }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          # Pull MudBook.exe, elevate.exe and the uninstaller back OUT of the final installer, so we check what ships.
+          New-Item -ItemType Directory -Force work\x | Out-Null
+          & 7z x -y -owork\x $inst | Out-Null
+          $pkg7 = Get-ChildItem work\x -Recurse -Filter 'app-64.7z' | Select-Object -First 1
+          & 7z x -y -owork\x\app $pkg7.FullName | Out-Null
+          $uninst = Get-ChildItem work\x -Recurse -File | Where-Object { $_.Name -like 'Uninstall*.exe' } | Select-Object -First 1
+          $check = [ordered]@{
+            'installer'                 = $inst
+            'installer:MudBook.exe'     = 'work\x\app\MudBook.exe'
+            'installer:elevate.exe'     = 'work\x\app\resources\elevate.exe'
+            'build:uninstaller'         = (Join-Path $dist '__uninstaller-nsis-mudbook.exe')
+          }
+          if ($uninst) { $check['installer:' + $uninst.Name] = $uninst.FullName }
+          Get-ChildItem work\x\app -Recurse -File -Include *.dll,*.node | ForEach-Object { $check['installer:' + $_.Name] = $_.FullName }
+          $report = @("MudBook $v signature report ($(Get-Date -Format u))", "")
+          $bad = 0
+          foreach ($k in $check.Keys) {
+            $f = $check[$k]
+            if (-not (Test-Path $f)) { $report += "MISSING  $k"; $bad++; continue }
+            $s = Get-AuthenticodeSignature $f
+            & $signtool.FullName verify /pa /tw /q $f | Out-Null; $st = $LASTEXITCODE
+            $subj = "$($s.SignerCertificate.Subject)"
+            $ours = $subj -match "CN=$([regex]::Escape($env:PUBLISHER))(,|$)"
+            $ok = ($s.Status -eq 'Valid') -and ($st -eq 0) -and ($null -ne $s.TimeStamperCertificate)
+            # Microsoft's own d3dcompiler_47.dll keeps its Microsoft signature; everything else must be ours.
+            $msOk = ($k -like '*d3dcompiler_47.dll') -and ($subj -match 'O=Microsoft Corporation')
+            if (-not ($ok -and ($ours -or $msOk))) { $bad++ }
+            $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $report += ("{0,-34} {1,-6} signtool={2} signer=[{3}] ts=[{4}] sha256={5}" -f $k, $s.Status, $st, $subj, $s.TimeStamperCertificate.Subject, $sha)
+          }
+          # latest.yml must describe the SIGNED installer
+          $yml = Get-Content (Join-Path $dist 'latest.yml') -Raw
+          $bytes = [IO.File]::ReadAllBytes($inst)
+          $b64 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::Create().ComputeHash($bytes))
+          $ymlOk = ($yml -match "(?m)^version: $([regex]::Escape($v))\s*$") -and ($yml -match "(?m)^sha512: $([regex]::Escape($b64))\s*$") -and ($yml -match "(?m)^\s+size: $($bytes.Length)\s*$")
+          if (-not $ymlOk) { $bad++ }
+          $report += "", "latest.yml version=$v size=$($bytes.Length) sha512=$b64 match=$ymlOk"
+          # electron-updater (what 1.3.35+ clients run before installing an update)
+          $js = "const {verifySignature:v}=require('./ebtool/node_modules/electron-updater/out/windowsExecutableCodeSignatureVerifier.js');const l={info(){},warn(){},error(){}};(async()=>{const a=await v([process.env.PUBLISHER],process.argv[1],l);const b=await v(['Not DFE'],process.argv[1],l);console.log(JSON.stringify({ours:a,other:b}));process.exit(a===null&&b!==null?0:1)})()"
+          $eu = node -e $js $inst; $euOk = ($LASTEXITCODE -eq 0)
+          if (-not $euOk) { $bad++ }
+          $report += "electron-updater verifySignature(['$env:PUBLISHER']) accepts, (['Not DFE']) rejects: $euOk  $eu"
+          $report += "", "installer sha256=$((Get-FileHash $inst -Algorithm SHA256).Hash.ToLower())"
+          $report | Set-Content (Join-Path $dist 'signature-report.txt') -Encoding utf8NoBOM
+          $report | ForEach-Object { Write-Host $_ }
+          ("## MudBook $v signing`n``````" + "`n" + ($report -join "`n") + "`n``````") | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host "--- signtool verbose (installer) ---"
+          & $signtool.FullName verify /pa /tw /v $inst
+          if ($bad -gt 0) { throw "$bad check(s) failed" }
+
+      - name: Keep signed output as a workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ inputs.tag }}
+          path: |
+            work/kit/dist/MudBook-Setup-*.exe
+            work/kit/dist/MudBook-Setup-*.exe.blockmap
+            work/kit/dist/latest.yml
+            work/kit/dist/signature-report.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Attach to the DRAFT release and remove the build input
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ steps.input.outputs.version }}'; $rid = '${{ steps.input.outputs.release_id }}'
+          $rel = gh api "repos/$env:GITHUB_REPOSITORY/releases/$rid" | ConvertFrom-Json
+          if (-not $rel.draft) { throw "release is no longer a draft - not uploading" }
+          $names = @("MudBook-Setup-$v.exe", "MudBook-Setup-$v.exe.blockmap", "latest.yml")
+          foreach ($n in $names) {
+            $old = @($rel.assets | Where-Object { $_.name -eq $n })
+            foreach ($o in $old) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/assets/$($o.id)" | Out-Null }
+            $f = Join-Path 'work\kit\dist' $n
+            $up = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$rid/assets?name=$([uri]::EscapeDataString($n))"
+            curl.exe -sSLf -X POST -H "Authorization: Bearer $env:GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$f" $up | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "upload of $n failed" }
+            Write-Host "attached $n"
+          }
+          gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/assets/${{ steps.input.outputs.input_asset_id }}" | Out-Null
+          Write-Host "removed build-input-$v.zip; release $($rel.html_url) stays a DRAFT"
