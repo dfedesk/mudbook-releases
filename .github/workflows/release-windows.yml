@@ -167,9 +167,10 @@ jobs:
             'installer'                 = $inst
             'installer:MudBook.exe'     = 'work\x\app\MudBook.exe'
             'installer:elevate.exe'     = 'work\x\app\resources\elevate.exe'
-            'build:uninstaller'         = (Join-Path $dist '__uninstaller-nsis-mudbook.exe')
           }
-          if ($uninst) { $check['installer:' + $uninst.Name] = $uninst.FullName }
+          # electron-builder deletes its temp __uninstaller-*.exe after embedding it, so check the copy inside the installer
+          if (-not $uninst) { throw "uninstaller not found inside the installer" }
+          $check['installer:' + $uninst.Name] = $uninst.FullName
           Get-ChildItem work\x\app -Recurse -File -Include *.dll,*.node | ForEach-Object { $check['installer:' + $_.Name] = $_.FullName }
           $report = @("MudBook $v signature report ($(Get-Date -Format u))", "")
           $bad = 0
