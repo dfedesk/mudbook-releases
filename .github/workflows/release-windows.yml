@@ -140,7 +140,7 @@ jobs:
           $kit = Get-Content work\kit\package.json -Raw | ConvertFrom-Json -AsHashtable
           foreach ($k in $cfg.win.Keys) { $kit.build.win[$k] = $cfg.win[$k] }
           $kit.build | ConvertTo-Json -Depth 20 | Set-Content work\kit\eb-config.json -Encoding utf8NoBOM   # runner-only, not uploaded
-          node ebtool\node_modules\electron-builder\cli.js --projectDir work\kit --config work\kit\eb-config.json `
+          node ebtool\node_modules\electron-builder\cli.js --projectDir work\kit --config eb-config.json `
             --win nsis --x64 --prepackaged (Resolve-Path work\win-unpacked).Path --publish never
           if ($LASTEXITCODE -ne 0) { throw "electron-builder failed ($LASTEXITCODE)" }
           Remove-Item work\kit\eb-config.json
