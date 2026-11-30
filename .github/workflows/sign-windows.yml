@@ -1,0 +1,138 @@
+# Signs an existing MudBook Windows installer from a GitHub Release with
+# Azure Artifact Signing (DFE Desk LLC certificate).
+#
+# This workflow does NOT modify or publish any release. The signed
+# installer, a recomputed latest.yml, and a rebuilt blockmap are uploaded
+# as a workflow artifact for download and review only.
+
+name: Sign Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag whose MudBook-Setup-*.exe should be signed (example: v1.3.33)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    name: Sign MudBook Windows installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Download installer and latest.yml from the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path sign-in, sign-out | Out-Null
+          gh release download $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY `
+            --pattern "MudBook-Setup-*.exe" `
+            --pattern "latest.yml" `
+            --dir sign-in
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed" }
+          $exe = @(Get-ChildItem -Path sign-in -File -Filter "MudBook-Setup-*.exe" |
+            Where-Object { $_.Name -notlike "*.blockmap" })
+          if ($exe.Count -ne 1) {
+            throw "Expected exactly one MudBook-Setup-*.exe on $env:RELEASE_TAG. Found: $($exe.Name -join ', ')"
+          }
+          Copy-Item $exe[0].FullName (Join-Path "sign-out" $exe[0].Name)
+          if (Test-Path "sign-in\latest.yml") { Copy-Item "sign-in\latest.yml" "sign-out\latest.yml" }
+          $before = Get-AuthenticodeSignature (Join-Path "sign-out" $exe[0].Name)
+          Write-Host "Ready to sign $($exe[0].Name) from $env:RELEASE_TAG (current signature status: $($before.Status))"
+
+      - name: Sign installer with Azure Artifact Signing
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-out
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: MudBook
+          description-url: https://mudbook.app
+
+      - name: Verify signature (signtool + Get-AuthenticodeSignature)
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on this runner." }
+          $exe = Get-ChildItem -Path sign-out -File -Filter "MudBook-Setup-*.exe" | Select-Object -First 1
+          & $signtool.FullName verify /pa /all /tw /v $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "Status:        $($sig.Status)"
+          Write-Host "StatusMessage: $($sig.StatusMessage)"
+          Write-Host "Signer:        $($sig.SignerCertificate.Subject)"
+          Write-Host "Issuer:        $($sig.SignerCertificate.Issuer)"
+          Write-Host "Thumbprint:    $($sig.SignerCertificate.Thumbprint)"
+          Write-Host "Timestamper:   $($sig.TimeStamperCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "Signature status is $($sig.Status), expected Valid" }
+          if ($sig.SignerCertificate.Subject -notmatch 'CN=DFE Desk LLC') { throw "Unexpected signer subject: $($sig.SignerCertificate.Subject)" }
+          if (-not $sig.TimeStamperCertificate) { throw "No timestamp on signature" }
+          "## Signature`n- File: $($exe.Name)`n- Status: $($sig.Status)`n- Signer: $($sig.SignerCertificate.Subject)`n- Issuer: $($sig.SignerCertificate.Issuer)`n- Timestamper: $($sig.TimeStamperCertificate.Subject)" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Recompute latest.yml sha512 and size for the signed installer
+        shell: pwsh
+        run: |
+          # electron-updater checks the installer's SHA-512 and size; signing
+          # changes the bytes, so latest.yml must be regenerated.
+          $exe = Get-ChildItem -Path sign-out -File -Filter "MudBook-Setup-*.exe" | Select-Object -First 1
+          $sha = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead($exe.FullName)
+          try { $digest = $sha.ComputeHash($stream) } finally { $stream.Close(); $sha.Dispose() }
+          $b64 = [Convert]::ToBase64String($digest)
+          $size = $exe.Length
+          $ymlPath = Join-Path "sign-out" "latest.yml"
+          $version = $exe.BaseName -replace '^MudBook-Setup-', ''
+          $releaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          if (Test-Path $ymlPath) {
+            $yml = Get-Content -Path $ymlPath -Raw
+            if ($yml -match '(?m)^version:\s*(.+)$') { $version = $Matches[1].Trim() }
+            if ($yml -match "(?m)^releaseDate:\s*'?([^'\r\n]+)'?") { $releaseDate = $Matches[1].Trim() }
+          }
+          $newYml = @(
+            "version: $version",
+            "files:",
+            "  - url: $($exe.Name)",
+            "    sha512: $b64",
+            "    size: $size",
+            "path: $($exe.Name)",
+            "sha512: $b64",
+            "releaseDate: '$releaseDate'"
+          ) -join "`n"
+          Set-Content -Path $ymlPath -Value ($newYml + "`n") -NoNewline -Encoding utf8NoBOM
+          Write-Host "latest.yml: size=$size sha512=$b64"
+
+      - name: Rebuild blockmap (optional)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path sign-out -File -Filter "MudBook-Setup-*.exe" | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path abtool | Out-Null
+          npm install --prefix abtool --no-save --silent app-builder-bin
+          $ab = Join-Path $PWD "abtool\node_modules\app-builder-bin\win\x64\app-builder.exe"
+          if (-not (Test-Path $ab)) { Write-Warning "app-builder.exe not found; skipping blockmap."; exit 0 }
+          & $ab blockmap --input $exe.FullName --output "$($exe.FullName).blockmap"
+          if ($LASTEXITCODE -ne 0) { Write-Warning "blockmap exited $LASTEXITCODE" } else { Write-Host "Wrote $($exe.Name).blockmap" }
+
+      - name: Upload signed files as a workflow artifact (release untouched)
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ inputs.release_tag }}
+          path: sign-out/
+          retention-days: 14
